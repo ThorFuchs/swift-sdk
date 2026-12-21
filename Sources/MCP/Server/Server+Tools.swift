@@ -8,6 +8,8 @@ struct ToolRegistry: Sendable {
         let tool: Tool
         let toolInfo: Server.ToolInfo
         let hasHeaderAnnotation: Bool
+        /// The tool's compiled schemas; `nil` when the server has no validator.
+        let schemaChecks: ToolSchemaChecks?
         let handler: @Sendable (CallTool.Parameters, Server.HandlerContext, Logger?) async throws -> CallTool.Result
     }
 
@@ -27,6 +29,7 @@ struct ToolRegistry: Sendable {
 
     mutating func register(
         _ tool: Tool,
+        schemaChecks: ToolSchemaChecks? = nil,
         handler: @escaping @Sendable (CallTool.Parameters, Server.HandlerContext, Logger?) async throws -> CallTool.Result
     ) -> UInt64 {
         nextID &+= 1
@@ -53,7 +56,7 @@ struct ToolRegistry: Sendable {
         }
         entries[key] = Entry(
             id: id, tool: tool, toolInfo: toolInfo,
-            hasHeaderAnnotation: hasHeaderAnnotation, handler: handler)
+            hasHeaderAnnotation: hasHeaderAnnotation, schemaChecks: schemaChecks, handler: handler)
         return id
     }
 
@@ -322,7 +325,22 @@ extension Server {
         if callContext.requestState == nil {
             callContext.requestState = params.requestState
         }
-        return try await entry.handler(params, callContext, logger)
+        guard let checks = entry.schemaChecks else {
+            return try await entry.handler(params, callContext, logger)
+        }
+        let toolName = params.name
+        if let message = checks.checkArguments(params.arguments, tool: toolName) {
+            return try await Self.deliverToolErrorResult(.error(message), context: callContext)
+        }
+        let serverLogger = logger
+        // A task-backed call is checked in runAsTask, when its work finishes.
+        callContext.toolResultCheck = { result in
+            guard let message = checks.checkResult(result, tool: toolName) else { return result }
+            serverLogger?.warning("Tool result does not match its output schema", metadata: ["tool": "\(MCPRequestHeaders.sanitized(toolName))"])
+            return .error(message)
+        }
+        let result = try await entry.handler(params, callContext, logger)
+        return callContext.toolResultCheck?(result) ?? result
     }
 
     // MARK: - Internal helpers
@@ -337,7 +355,17 @@ extension Server {
             )
         }
 
-        let id = toolRegistry.register(tool, handler: handler)
+        let checks = schemaValidator.map { ToolSchemaChecks(tool: tool, validator: $0) }
+        if let checks {
+            for (kind, compiled) in [("input", Optional(checks.input)), ("output", checks.output)] {
+                if case .failure(let error)? = compiled {
+                    logRegistryWarning(
+                        "The \(kind) schema of tool \"\(MCPRequestHeaders.sanitized(tool.name))\" cannot be used (\(error)); calls to it will fail."
+                    )
+                }
+            }
+        }
+        let id = toolRegistry.register(tool, schemaChecks: checks, handler: handler)
         if derivesCapabilities {
             capabilities.tools = .init(listChanged: true)
         }

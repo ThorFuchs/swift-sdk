@@ -2069,7 +2069,13 @@ extension Server.HandlerContext {
         let context = TaskContext(
             taskID: record.id, handlerContext: inlineContext, manager: runtime.manager, bridge: nil,
             progress: taskProgress)
-        await runtime.manager.start(record.id, body, context: context)
+        let work: @Sendable (TaskContext) async throws -> CallTool.Result
+        if let check = toolResultCheck {
+            work = { taskContext in check(try await body(taskContext)) }
+        } else {
+            work = body
+        }
+        await runtime.manager.start(record.id, work, context: context)
         return CallTool.Result.creating(record.snapshot(detailed: false))
     }
 }

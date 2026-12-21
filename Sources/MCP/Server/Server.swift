@@ -939,6 +939,9 @@ public actor Server {
     /// Runs before requests not covered by an initialized session; set at `Server.init`.
     private let admissionCheck: AdmissionCheck?
 
+    /// Checks tool arguments and results against their schemas; `nil` when off.
+    nonisolated let schemaValidator: (any JSONSchemaValidator)?
+
     /// A check that runs before requests not covered by an initialized session, with the
     /// request's context. Throwing refuses the request: an ``MCPError`` is sent as is, any other
     /// error as -32600.
@@ -1008,7 +1011,8 @@ public actor Server {
         capabilities: Server.Capabilities? = nil,
         configuration: Configuration = .default,
         requestStateProtection: RequestStateProtection = .ephemeral(),
-        admissionCheck: AdmissionCheck? = nil
+        admissionCheck: AdmissionCheck? = nil,
+        schemaValidator: (any JSONSchemaValidator)? = nil
     ) {
         self.init(
             info: Implementation(name: name, version: version),
@@ -1016,7 +1020,8 @@ public actor Server {
             capabilities: capabilities,
             configuration: configuration,
             requestStateProtection: requestStateProtection,
-            admissionCheck: admissionCheck
+            admissionCheck: admissionCheck,
+            schemaValidator: schemaValidator
         )
     }
 
@@ -1057,8 +1062,10 @@ public actor Server {
         capabilities: Server.Capabilities? = nil,
         configuration: Configuration = .default,
         requestStateProtection: RequestStateProtection = .ephemeral(),
-        admissionCheck: AdmissionCheck? = nil
+        admissionCheck: AdmissionCheck? = nil,
+        schemaValidator: (any JSONSchemaValidator)? = nil
     ) {
+        self.schemaValidator = schemaValidator
         self.info = info
         self.encodedServerInfoValue = try? Value(encoding: info)
         self.capabilities = capabilities ?? Capabilities()
