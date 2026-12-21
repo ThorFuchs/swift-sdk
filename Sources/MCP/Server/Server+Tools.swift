@@ -262,6 +262,7 @@ extension Server {
         handler: @escaping @Sendable (Arguments, HandlerContext) async throws -> Output
     ) -> ToolRegistration {
         let toolName = tool.name
+        let hasOutputSchema = tool.outputSchema != nil
         return registerTool(tool) { params, context, logger in
             let decoded: Arguments
             switch try Self.decodeToolArguments(params.arguments, as: arguments, toolName: toolName) {
@@ -272,7 +273,9 @@ extension Server {
             }
             return try await Self.runToolWork(toolName: toolName, context: context, logger: logger) { callContext in
                 let result = try await handler(decoded, callContext)
-                return try Self.encodeStructuredToolOutput(result)
+                // At 2026-07-28 a tool with an output schema may return any JSON value (SEP-2106).
+                return try Self.encodeStructuredToolOutput(
+                    result, anyValue: hasOutputSchema && (callContext.profile?.usesResultType ?? false))
             }
         }
     }
@@ -328,16 +331,30 @@ extension Server {
         guard let checks = entry.schemaChecks else {
             return try await entry.handler(params, callContext, logger)
         }
+        return try await Self.callValidated(entry, checks: checks, params: params, context: callContext, logger: logger)
+    }
+
+    /// Runs a registered tool between its schema checks, off the server's actor.
+    private static func callValidated(
+        _ entry: ToolRegistry.Entry,
+        checks: ToolSchemaChecks,
+        params: CallTool.Parameters,
+        context: HandlerContext,
+        logger: Logger?
+    ) async throws -> CallTool.Result {
+        var callContext = context
         let toolName = params.name
         if let message = checks.checkArguments(params.arguments, tool: toolName) {
-            return try await Self.deliverToolErrorResult(.error(message), context: callContext)
+            return try await deliverToolErrorResult(.error(message), context: callContext)
         }
-        let serverLogger = logger
+        let objectOnly = !(context.profile?.usesResultType ?? false)
         // A task-backed call is checked in runAsTask, when its work finishes.
         callContext.toolResultCheck = { result in
-            guard let message = checks.checkResult(result, tool: toolName) else { return result }
-            serverLogger?.warning("Tool result does not match its output schema", metadata: ["tool": "\(MCPRequestHeaders.sanitized(toolName))"])
-            return .error(message)
+            guard let issues = checks.checkResult(result, objectOnly: objectOnly) else { return result }
+            logger?.error(
+                "Tool result does not match its output schema",
+                metadata: ["tool": "\(MCPRequestHeaders.sanitized(toolName))", "issues": "\(issues.prefix(20))"])
+            return .error("Tool '\(ToolSchemaChecks.modelText(toolName, limit: 128))' returned a result that does not match its output schema.")
         }
         let result = try await entry.handler(params, callContext, logger)
         return callContext.toolResultCheck?(result) ?? result
@@ -356,14 +373,10 @@ extension Server {
         }
 
         let checks = schemaValidator.map { ToolSchemaChecks(tool: tool, validator: $0) }
-        if let checks {
-            for (kind, compiled) in [("input", Optional(checks.input)), ("output", checks.output)] {
-                if case .failure(let error)? = compiled {
-                    logRegistryWarning(
-                        "The \(kind) schema of tool \"\(MCPRequestHeaders.sanitized(tool.name))\" cannot be used (\(error)); calls to it will fail."
-                    )
-                }
-            }
+        if let (kind, error) = checks?.unusable {
+            logger?.error(
+                "A tool schema cannot be used; calls to the tool will fail",
+                metadata: ["tool": "\(MCPRequestHeaders.sanitized(tool.name))", "schema": "\(kind)", "error": "\(error)"])
         }
         let id = toolRegistry.register(tool, schemaChecks: checks, handler: handler)
         if derivesCapabilities {
@@ -520,7 +533,8 @@ extension Server {
     }
 
     private static func encodeStructuredToolOutput<Output: Encodable>(
-        _ output: Output
+        _ output: Output,
+        anyValue: Bool = false
     ) throws -> CallTool.Result {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
@@ -530,6 +544,10 @@ extension Server {
         case .object:
             let jsonText = String(decoding: try encoder.encode(value), as: UTF8.self)
             return CallTool.Result(content: [.text(jsonText)], structuredContent: value)
+        case .string(let text) where anyValue:
+            return CallTool.Result(content: [.text(text)], structuredContent: value)
+        case _ where anyValue:
+            return CallTool.Result(content: [.text(String(decoding: data, as: UTF8.self))], structuredContent: value)
         case .string(let text):
             return CallTool.Result(content: [.text(text)])
         default:
