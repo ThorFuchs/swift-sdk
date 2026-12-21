@@ -22,13 +22,13 @@ import Foundation
 /// Before calling ``compile(_:)``, the SDK itself refuses schemas with a
 /// `$ref` outside the document and schemas nested deeper than
 /// ``JSONSchemaValidationError/maximumSchemaDepth``.
-public protocol JSONSchemaValidator: Sendable {
+public protocol JSONSchemaEngine: Sendable {
     /// Prepares a schema once, so that each later check reuses it.
-    func compile(_ schema: Value) throws(JSONSchemaValidationError) -> any CompiledJSONSchema
+    func compile(_ schema: Value) throws(JSONSchemaValidationError) -> any PreparedJSONSchema
 }
 
-/// A schema prepared by a ``JSONSchemaValidator``.
-public protocol CompiledJSONSchema: Sendable {
+/// A schema prepared by a ``JSONSchemaEngine``.
+public protocol PreparedJSONSchema: Sendable {
     /// Checks one instance. An instance that does not conform is a result,
     /// not an error; this throws only when the check cannot finish.
     func validate(_ instance: Value) throws(JSONSchemaValidationError) -> JSONSchemaValidationResult
@@ -152,20 +152,20 @@ enum SchemaPrecheck {
 
 /// The compiled schemas of one tool, or why they could not be compiled.
 struct ToolSchemaChecks: Sendable {
-    let input: Swift.Result<any CompiledJSONSchema, JSONSchemaValidationError>
-    let output: Swift.Result<any CompiledJSONSchema, JSONSchemaValidationError>?
+    let input: Swift.Result<any PreparedJSONSchema, JSONSchemaValidationError>
+    let output: Swift.Result<any PreparedJSONSchema, JSONSchemaValidationError>?
     /// Whether the output schema can only be met by an object (`"type": "object"`).
     let outputIsObject: Bool
 
-    init(tool: Tool, validator: any JSONSchemaValidator) {
+    init(tool: Tool, validator: any JSONSchemaEngine) {
         input = Self.compile(tool.inputSchema, validator)
         output = tool.outputSchema.map { Self.compile($0, validator) }
         outputIsObject = tool.outputSchema?.objectValue?["type"] == "object"
     }
 
     private static func compile(
-        _ schema: Value, _ validator: any JSONSchemaValidator
-    ) -> Swift.Result<any CompiledJSONSchema, JSONSchemaValidationError> {
+        _ schema: Value, _ validator: any JSONSchemaEngine
+    ) -> Swift.Result<any PreparedJSONSchema, JSONSchemaValidationError> {
         Swift.Result { () throws(JSONSchemaValidationError) in
             try SchemaPrecheck.check(schema)
             return try validator.compile(schema)

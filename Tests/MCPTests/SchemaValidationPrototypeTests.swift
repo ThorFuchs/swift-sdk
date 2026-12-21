@@ -4,8 +4,8 @@ import Testing
 @testable import MCP
 
 /// A deliberately tiny engine for tests: `type`, `properties`, `required`, local `$ref`.
-private struct TinyEngine: JSONSchemaValidator {
-    struct Compiled: CompiledJSONSchema {
+private struct TinyEngine: JSONSchemaEngine {
+    struct Compiled: PreparedJSONSchema {
         let root: Value
         func validate(_ instance: Value) throws(JSONSchemaValidationError) -> JSONSchemaValidationResult {
             var issues: [JSONSchemaValidationResult.Issue] = []
@@ -43,7 +43,7 @@ private struct TinyEngine: JSONSchemaValidator {
             }
         }
     }
-    func compile(_ schema: Value) throws(JSONSchemaValidationError) -> any CompiledJSONSchema {
+    func compile(_ schema: Value) throws(JSONSchemaValidationError) -> any PreparedJSONSchema {
         if let dialect = schema.objectValue?["$schema"]?.stringValue,
             dialect != "https://json-schema.org/draft/2020-12/schema"
         {

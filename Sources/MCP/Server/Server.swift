@@ -940,7 +940,7 @@ public actor Server {
     private let admissionCheck: AdmissionCheck?
 
     /// Checks tool arguments and results against their schemas; `nil` when off.
-    nonisolated let schemaValidator: (any JSONSchemaValidator)?
+    nonisolated let schemaValidator: (any JSONSchemaEngine)?
 
     /// A check that runs before requests not covered by an initialized session, with the
     /// request's context. Throwing refuses the request: an ``MCPError`` is sent as is, any other
@@ -1012,7 +1012,7 @@ public actor Server {
         configuration: Configuration = .default,
         requestStateProtection: RequestStateProtection = .ephemeral(),
         admissionCheck: AdmissionCheck? = nil,
-        schemaValidator: (any JSONSchemaValidator)? = nil
+        schemaValidator: (any JSONSchemaEngine)? = nil
     ) {
         self.init(
             info: Implementation(name: name, version: version),
@@ -1063,7 +1063,7 @@ public actor Server {
         configuration: Configuration = .default,
         requestStateProtection: RequestStateProtection = .ephemeral(),
         admissionCheck: AdmissionCheck? = nil,
-        schemaValidator: (any JSONSchemaValidator)? = nil
+        schemaValidator: (any JSONSchemaEngine)? = nil
     ) {
         self.schemaValidator = schemaValidator
         self.info = info
