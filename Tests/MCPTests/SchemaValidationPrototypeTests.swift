@@ -155,6 +155,15 @@ struct SchemaValidationPrototypeTests {
         #expect(refused(["x-hidden": ["a": ["$ref": "https://example.com/x"]], "allOf": [["$ref": "#/x-hidden/a"]]]))
         #expect(refused(["default": ["$ref": "https://example.com/x"], "$ref": "#%2Fdefault"]))
         #expect(refused(["$id": "https://example.com/root", "examples": [["$ref": "http://evil.test/"]], "$ref": "https://example.com/root#/examples/0"]))
+        // A pointer into another resource resolves relative references against that resource.
+        #expect(refused([
+            "$defs": ["b": ["$id": "https://example.com/b/", "const": ["$ref": "evil.json"]]],
+            "$ref": "#/$defs/b/const",
+        ]))
+        // Older dialects' subschema keywords are checked too.
+        #expect(refused(["dependencies": ["a": ["$ref": "https://example.com/x"]]]))
+        #expect(refused(["additionalItems": ["$ref": "https://example.com/x"]]))
+        #expect(!refused(["dependencies": ["a": ["b", "c"]]]))
         // Spellings Foundation cannot parse are still checked.
         #expect(refused(["$ref": "https://example.com/a b"]))
         #expect(refused(["$id": "https://example.com/root/", "$ref": "a b.json"]))

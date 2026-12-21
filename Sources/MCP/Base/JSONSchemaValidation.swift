@@ -113,13 +113,16 @@ public struct JSONSchemaValidationError: Error, Hashable, Sendable, CustomString
 enum SchemaPrecheck {
     private static let maximumNodes = 100_000
     /// Keywords whose value is one subschema.
+    /// Older dialects' keywords are included for engines that support them; a 2020-12
+    /// engine ignores them, so checking them costs nothing.
     private static let schemaKeywords: Set<String> = [
         "additionalProperties", "propertyNames", "items", "contains", "not", "if", "then", "else",
-        "unevaluatedItems", "unevaluatedProperties", "contentSchema",
+        "unevaluatedItems", "unevaluatedProperties", "contentSchema", "additionalItems",
     ]
-    /// Keywords whose value maps names to subschemas.
+    /// Keywords whose value maps names to subschemas (`dependencies` maps to a schema
+    /// or to an array of names; only object members are visited).
     private static let schemaMapKeywords: Set<String> = [
-        "properties", "patternProperties", "$defs", "definitions", "dependentSchemas",
+        "properties", "patternProperties", "$defs", "definitions", "dependentSchemas", "dependencies",
     ]
     /// Keywords whose value is an array of subschemas.
     private static let schemaArrayKeywords: Set<String> = ["allOf", "anyOf", "oneOf", "prefixItems"]
@@ -196,9 +199,9 @@ enum SchemaPrecheck {
                 guard parts.count == 2, parts[1].hasPrefix("/") || parts[1].hasPrefix("%2F") || parts[1].hasPrefix("%2f"),
                     let resource = resources[String(parts[0])],
                     visited.insert(target).inserted,
-                    let found = pointee(String(parts[1]), in: resource)
+                    let (found, base) = pointee(String(parts[1]), in: resource, base: String(parts[0]))
                 else { continue }
-                stack.append(.init(schema: found, base: String(parts[0]), depth: 0))
+                stack.append(.init(schema: found, base: base, depth: 0))
             }
         }
         for (target, _) in references {
@@ -249,11 +252,19 @@ enum SchemaPrecheck {
         text.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? text
     }
 
-    /// The value a JSON Pointer fragment names, or `nil`.
-    private static func pointee(_ fragment: String, in root: Value) -> Value? {
+    /// The value a JSON Pointer fragment names, with the base URI in effect at its parent
+    /// (an `$id` on the way changes it), or `nil`.
+    private static func pointee(_ fragment: String, in root: Value, base rootBase: String) -> (Value, String)? {
         guard let decoded = fragment.removingPercentEncoding else { return nil }
         var current = root
+        var base = rootBase
+        var first = true
         for token in decoded.split(separator: "/", omittingEmptySubsequences: false).dropFirst() {
+            // The resource root's own $id is already in rootBase.
+            if !first, case .object(let object) = current, case .string(let id)? = object["$id"] {
+                base = documentPart(resolve(id, against: base))
+            }
+            first = false
             let key = token.replacingOccurrences(of: "~1", with: "/").replacingOccurrences(of: "~0", with: "~")
             switch current {
             case .object(let object):
@@ -266,7 +277,7 @@ enum SchemaPrecheck {
                 return nil
             }
         }
-        return current
+        return (current, base)
     }
 }
 
@@ -280,7 +291,8 @@ struct ToolSchemaChecks: Sendable {
     init(tool: Tool, validator: any JSONSchemaEngine) {
         input = Self.compile(tool.inputSchema, validator)
         output = tool.outputSchema.map { Self.compile($0, validator) }
-        outputIsObject = tool.outputSchema?.objectValue?["type"] == "object"
+        let type = tool.outputSchema?.objectValue?["type"]
+        outputIsObject = type == "object" || type == ["object"]
     }
 
     private static func compile(
@@ -333,7 +345,8 @@ struct ToolSchemaChecks: Sendable {
         }
         do throws(JSONSchemaValidationError) {
             let verdict = try output.get().validate(structured)
-            return verdict.isValid ? nil : verdict.issues.map { "\($0.instanceLocation.isEmpty ? "/" : $0.instanceLocation): \($0.message)" }
+            // Locations only: engine messages may quote the result, which can hold user data.
+            return verdict.isValid ? nil : verdict.issues.map { "\($0.instanceLocation.isEmpty ? "/" : $0.instanceLocation) at \($0.keywordLocation)" }
         } catch {
             return ["could not be validated (\(error))"]
         }
