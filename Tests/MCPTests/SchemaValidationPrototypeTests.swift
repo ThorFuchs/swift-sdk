@@ -108,23 +108,18 @@ struct SchemaValidationPrototypeTests {
         #expect(toolError.content == [.text("tool failed")])
     }
 
-    @Test func unusableSchemaFailsClosed() async throws {
-        let server = Server(name: "s", version: "1", schemaValidator: TinyEngine())
-        let remote = Tool(name: "remote", inputSchema: ["$ref": "https://example.com/schema.json"])
-        await server.addTool(remote) { _, _ in .text("must not run") }
-        let result = try await call(server, "remote", [:])
-        #expect(result.isError)
-        let draft7 = Tool(name: "d7", inputSchema: ["$schema": "http://json-schema.org/draft-07/schema#", "type": "object"])
-        await server.addTool(draft7) { _, _ in .text("must not run") }
-        #expect(try await call(server, "d7", [:]).isError)
-    }
-
-    @Test func unusableOutputSchemaStopsTheHandler() async throws {
+    @Test func unusableSchemaFailsClosedWithInternalError() async throws {
         let server = Server(name: "s", version: "1", schemaValidator: TinyEngine())
         let ran = Locked(false)
-        let tool = Tool(name: "t", outputSchema: ["$ref": "https://example.com/out.json"])
-        await server.addTool(tool) { _, _ in ran.withLock { $0 = true }; return .structured(["a": 1]) }
-        #expect(try await call(server, "t", [:]).isError)
+        let remote = Tool(name: "remote", inputSchema: ["$ref": "https://example.com/schema.json"])
+        await server.addTool(remote) { _, _ in ran.withLock { $0 = true }; return .text("must not run") }
+        await #expect(throws: MCPError.internalError("Tool schema cannot be used")) { try await call(server, "remote", [:]) }
+        let draft7 = Tool(name: "d7", inputSchema: ["$schema": "http://json-schema.org/draft-07/schema#", "type": "object"])
+        await server.addTool(draft7) { _, _ in ran.withLock { $0 = true }; return .text("must not run") }
+        await #expect(throws: MCPError.self) { try await call(server, "d7", [:]) }
+        let output = Tool(name: "t", outputSchema: ["$ref": "https://example.com/out.json"])
+        await server.addTool(output) { _, _ in ran.withLock { $0 = true }; return .structured(["a": 1]) }
+        await #expect(throws: MCPError.self) { try await call(server, "t", [:]) }
         #expect(ran.withLock { $0 } == false)
     }
 
@@ -152,7 +147,23 @@ struct SchemaValidationPrototypeTests {
             "$ref": "b.json",
         ]
         #expect(!refused(nested))
+        // The prototype's first check compared raw $id strings and refused this one.
+        #expect(!refused(["$id": "https://example.com/root/", "$defs": ["b": ["$id": "b.json"]], "$ref": "https://example.com/root/b.json"]))
         #expect(refused(["$id": "https://example.com/root/", "$ref": "other.json"]))
+        // A pointer reference makes its target a schema, even under data or unknown keywords.
+        #expect(refused(["const": ["$ref": "https://example.com/x"], "$ref": "#/const"]))
+        #expect(refused(["x-hidden": ["a": ["$ref": "https://example.com/x"]], "allOf": [["$ref": "#/x-hidden/a"]]]))
+        #expect(refused(["default": ["$ref": "https://example.com/x"], "$ref": "#%2Fdefault"]))
+        #expect(refused(["$id": "https://example.com/root", "examples": [["$ref": "http://evil.test/"]], "$ref": "https://example.com/root#/examples/0"]))
+        // Spellings Foundation cannot parse are still checked.
+        #expect(refused(["$ref": "https://example.com/a b"]))
+        #expect(refused(["$id": "https://example.com/root/", "$ref": "a b.json"]))
+        // Scheme and host compare case-insensitively.
+        #expect(!refused(["$defs": ["a": ["$id": "https://Example.COM/a"]], "$ref": "HTTPS://example.com/a"]))
+        // The 2020-12 meta-schemas are bundled by engines, not fetched.
+        #expect(!refused(["$ref": "https://json-schema.org/draft/2020-12/schema"]))
+        // Self-referencing pointers terminate.
+        #expect(!refused(["$defs": ["a": ["$ref": "#/$defs/a"]], "$ref": "#/$defs/a"]))
         // Without a base, or with a non-fetching scheme, resolution is the engine's job.
         #expect(!refused(["$ref": "other.json"]))
         #expect(!refused(["$ref": "urn:example:missing"]))

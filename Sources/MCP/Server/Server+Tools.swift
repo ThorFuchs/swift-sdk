@@ -341,6 +341,13 @@ extension Server {
     ) async throws -> CallTool.Result {
         var callContext = context
         let toolName = params.name
+        // An unusable schema is the server's fault and a retry cannot fix it: -32603.
+        if let (kind, error) = checks.unusable {
+            logger?.error(
+                "A tool schema cannot be used",
+                metadata: ["tool": "\(MCPRequestHeaders.sanitized(toolName))", "schema": "\(kind)", "error": "\(error)"])
+            throw MCPError.internalError("Tool schema cannot be used")
+        }
         if let message = checks.checkArguments(params.arguments, tool: toolName) {
             return try await deliverToolErrorResult(.error(message), context: callContext)
         }
@@ -374,9 +381,11 @@ extension Server {
 
         let checks = schemaValidator.map { ToolSchemaChecks(tool: tool, validator: $0) }
         if let (kind, error) = checks?.unusable {
-            logger?.error(
-                "A tool schema cannot be used; calls to the tool will fail",
-                metadata: ["tool": "\(MCPRequestHeaders.sanitized(tool.name))", "schema": "\(kind)", "error": "\(error)"])
+            // Tools are usually added before start(), when there is no logger yet;
+            // logRegistryWarning keeps the message until there is one.
+            logRegistryWarning(
+                "The \(kind) schema of tool \"\(MCPRequestHeaders.sanitized(tool.name))\" cannot be used (\(error)); calls to the tool will fail with -32603."
+            )
         }
         let id = toolRegistry.register(tool, schemaChecks: checks, handler: handler)
         if derivesCapabilities {

@@ -125,71 +125,148 @@ enum SchemaPrecheck {
     private static let schemaArrayKeywords: Set<String> = ["allOf", "anyOf", "oneOf", "prefixItems"]
     /// URI schemes that would make an engine reach outside the process.
     private static let fetchingSchemes: Set<String> = ["http", "https", "ftp", "ws", "wss", "file"]
+    /// The 2020-12 meta-schemas; engines bundle them, so a reference to one is not a fetch.
+    private static let metaSchemaPrefix = "https://json-schema.org/draft/2020-12/"
+
+    private struct Pending {
+        var schema: Value
+        /// The base URI in effect, `""` for a document without an absolute `$id`.
+        var base: String
+        var depth: Int
+    }
 
     /// Refuses, before any engine sees it, a schema that nests too deeply or whose
     /// `$ref` or `$dynamicRef` resolves to a network or file URI that the document does
     /// not declare with `$id`. Any other reference goes to the engine, which resolves
     /// it offline or throws ``JSONSchemaValidationError/Reason/unresolvedReference``.
     ///
-    /// Only schema positions are visited: a `"$ref"` inside `const`, `enum`, `default`,
-    /// `examples` or an unknown keyword is data, not a reference.
+    /// Only schema positions are visited, so a `"$ref"` inside `const`, `enum`, `default`,
+    /// `examples` or an unknown keyword is data. A JSON Pointer reference makes its target
+    /// a schema position, wherever it points, so the target is visited too.
     static func check(_ schema: Value) throws(JSONSchemaValidationError) {
-        var declared: Set<String> = []
-        var references: [URL] = []
-        var stack: [(schema: Value, base: URL?, depth: Int)] = [(schema, nil, 0)]
+        var resources: [String: Value] = ["": schema]
+        var references: [(target: String, base: String)] = []
+        var visited: Set<String> = []
+        var stack = [Pending(schema: schema, base: "", depth: 0)]
         var nodes = 0
-        while let (value, inherited, depth) = stack.popLast() {
-            nodes += 1
-            guard nodes <= maximumNodes else {
-                throw JSONSchemaValidationError(.limitExceeded, "the schema has more than \(maximumNodes) nodes")
-            }
-            guard depth <= JSONSchemaValidationError.maximumSchemaDepth else {
-                throw JSONSchemaValidationError(
-                    .limitExceeded, "the schema nests deeper than \(JSONSchemaValidationError.maximumSchemaDepth)")
-            }
-            guard case .object(let object) = value else { continue }
-            var base = inherited
-            if case .string(let id)? = object["$id"], let resolved = resolve(id, against: base) {
-                base = resolved
-                declared.insert(documentPart(resolved))
-            }
-            for keyword in ["$ref", "$dynamicRef"] {
-                if case .string(let reference)? = object[keyword], let resolved = resolve(reference, against: base) {
-                    references.append(resolved)
+        var followed = 0
+        while true {
+            while let pending = stack.popLast() {
+                nodes += 1
+                guard nodes <= maximumNodes else {
+                    throw JSONSchemaValidationError(.limitExceeded, "the schema has more than \(maximumNodes) nodes")
                 }
-            }
-            for (key, child) in object {
-                if schemaKeywords.contains(key) {
-                    if case .array(let items) = child, key == "items" {
-                        for item in items { stack.append((item, base, depth + 1)) }
-                    } else {
-                        stack.append((child, base, depth + 1))
+                guard pending.depth <= JSONSchemaValidationError.maximumSchemaDepth else {
+                    throw JSONSchemaValidationError(
+                        .limitExceeded, "the schema nests deeper than \(JSONSchemaValidationError.maximumSchemaDepth)")
+                }
+                guard case .object(let object) = pending.schema else { continue }
+                var base = pending.base
+                if case .string(let id)? = object["$id"] {
+                    base = documentPart(resolve(id, against: base))
+                    if resources[base] == nil { resources[base] = pending.schema }
+                }
+                for keyword in ["$ref", "$dynamicRef"] {
+                    if case .string(let reference)? = object[keyword] {
+                        references.append((resolve(reference, against: base), base))
                     }
-                } else if schemaMapKeywords.contains(key), case .object(let members) = child {
-                    for member in members.values { stack.append((member, base, depth + 1)) }
-                } else if schemaArrayKeywords.contains(key), case .array(let items) = child {
-                    for item in items { stack.append((item, base, depth + 1)) }
                 }
+                let depth = pending.depth + 1
+                for (key, child) in object {
+                    if schemaKeywords.contains(key) {
+                        if case .array(let items) = child, key == "items" {
+                            for item in items { stack.append(.init(schema: item, base: base, depth: depth)) }
+                        } else {
+                            stack.append(.init(schema: child, base: base, depth: depth))
+                        }
+                    } else if schemaMapKeywords.contains(key), case .object(let members) = child {
+                        for member in members.values { stack.append(.init(schema: member, base: base, depth: depth)) }
+                    } else if schemaArrayKeywords.contains(key), case .array(let items) = child {
+                        for item in items { stack.append(.init(schema: item, base: base, depth: depth)) }
+                    }
+                }
+            }
+            // Follow JSON Pointer references into the document; their targets are schemas
+            // even when they sit under `const`, `default` or an unknown keyword.
+            guard followed < references.count else { break }
+            while followed < references.count {
+                let (target, _) = references[followed]
+                followed += 1
+                let parts = target.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)
+                guard parts.count == 2, parts[1].hasPrefix("/") || parts[1].hasPrefix("%2F") || parts[1].hasPrefix("%2f"),
+                    let resource = resources[String(parts[0])],
+                    visited.insert(target).inserted,
+                    let found = pointee(String(parts[1]), in: resource)
+                else { continue }
+                stack.append(.init(schema: found, base: String(parts[0]), depth: 0))
             }
         }
-        for reference in references {
-            guard let scheme = reference.scheme?.lowercased(), fetchingSchemes.contains(scheme) else { continue }
-            guard declared.contains(documentPart(reference)) else {
+        for (target, _) in references {
+            let document = documentPart(target)
+            guard let scheme = scheme(of: document), fetchingSchemes.contains(scheme),
+                !document.lowercased().hasPrefix(metaSchemaPrefix)
+            else { continue }
+            guard resources[document] != nil else {
                 throw JSONSchemaValidationError(.unresolvedReference, "a reference would need fetching")
             }
         }
     }
 
-    /// Resolves a URI reference; `nil` when it stays relative or does not parse.
-    private static func resolve(_ text: String, against base: URL?) -> URL? {
-        guard let url = URL(string: text, relativeTo: base)?.absoluteURL, url.scheme != nil else { return nil }
-        return url
+    /// The lowercased scheme of an absolute URI reference, else `nil` (RFC 3986 section 3.1).
+    private static func scheme(of text: String) -> String? {
+        guard let colon = text.firstIndex(of: ":") else { return nil }
+        let name = text[..<colon]
+        guard let first = name.unicodeScalars.first, ("a"..."z").contains(first) || ("A"..."Z").contains(first),
+            name.unicodeScalars.allSatisfy({ ("a"..."z").contains($0) || ("A"..."Z").contains($0) || ("0"..."9").contains($0) || "+-.".unicodeScalars.contains($0) })
+        else { return nil }
+        return name.lowercased()
+    }
+
+    /// Resolves a URI reference against a base (RFC 3986 section 5.2). The result keeps a
+    /// fetching scheme whenever the reference or its base has one, even when Foundation
+    /// cannot parse the text, so that no spelling slips past the check above.
+    private static func resolve(_ text: String, against base: String) -> String {
+        if scheme(of: text) != nil { return normalized(text) }
+        if base.isEmpty { return text.hasPrefix("#") ? text : "relative:" + text }
+        if text.hasPrefix("#") { return base + text }
+        if let url = URL(string: text, relativeTo: URL(string: base))?.absoluteURL, url.scheme != nil {
+            return normalized(url.absoluteString)
+        }
+        // Unparseable, but relative to a known base: keep the base's scheme so it is checked.
+        return base + "/unresolvable:" + text
+    }
+
+    /// Lowercases scheme and host, as RFC 3986 section 6.2.2.1 allows.
+    private static func normalized(_ text: String) -> String {
+        guard var components = URLComponents(string: text) else { return text }
+        components.scheme = components.scheme?.lowercased()
+        components.host = components.host?.lowercased()
+        return components.string ?? text
     }
 
     /// The URI without its fragment.
-    private static func documentPart(_ url: URL) -> String {
-        let text = url.absoluteString
-        return text.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? text
+    private static func documentPart(_ text: String) -> String {
+        text.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? text
+    }
+
+    /// The value a JSON Pointer fragment names, or `nil`.
+    private static func pointee(_ fragment: String, in root: Value) -> Value? {
+        guard let decoded = fragment.removingPercentEncoding else { return nil }
+        var current = root
+        for token in decoded.split(separator: "/", omittingEmptySubsequences: false).dropFirst() {
+            let key = token.replacingOccurrences(of: "~1", with: "/").replacingOccurrences(of: "~0", with: "~")
+            switch current {
+            case .object(let object):
+                guard let next = object[key] else { return nil }
+                current = next
+            case .array(let array):
+                guard let index = Int(key), array.indices.contains(index) else { return nil }
+                current = array[index]
+            default:
+                return nil
+            }
+        }
+        return current
     }
 }
 
@@ -231,9 +308,6 @@ struct ToolSchemaChecks: Sendable {
     /// `nil` when the call may run, else the message of the tool error.
     func checkArguments(_ arguments: [String: Value]?, tool: String) -> String? {
         let name = Self.modelText(tool, limit: 128)
-        if let (kind, error) = unusable {
-            return "Tool '\(name)' cannot be called: its \(kind) schema cannot be used (\(error.reason))."
-        }
         do throws(JSONSchemaValidationError) {
             let verdict = try input.get().validate(.object(arguments ?? [:]))
             guard !verdict.isValid else { return nil }
