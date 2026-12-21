@@ -121,9 +121,10 @@ extension Server {
         /// How the request may run as a task; set for `tools/call` on a server with tasks enabled.
         var taskRuntime: TaskRuntime?
 
-        /// Checks a registered tool's final result against its output schema; set by
-        /// `callRegisteredTool` on a server with a schema validator.
-        var toolResultCheck: (@Sendable (CallTool.Result) -> CallTool.Result)?
+        /// Checks a registered tool's final result against its output schema and throws
+        /// -32603 when it does not match; set by `callRegisteredTool` on a server with a
+        /// schema validator.
+        var toolResultCheck: (@Sendable (CallTool.Result) throws(MCPError) -> CallTool.Result)?
 
         /// Sends input requests to the client during the request; set on connections that allow
         /// server requests.

@@ -2071,7 +2071,7 @@ extension Server.HandlerContext {
             progress: taskProgress)
         let work: @Sendable (TaskContext) async throws -> CallTool.Result
         if let check = toolResultCheck {
-            work = { taskContext in check(try await body(taskContext)) }
+            work = { taskContext in try check(try await body(taskContext)) }
         } else {
             work = body
         }

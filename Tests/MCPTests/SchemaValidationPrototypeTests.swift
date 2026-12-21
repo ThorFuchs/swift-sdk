@@ -94,15 +94,15 @@ struct SchemaValidationPrototypeTests {
         #expect(good.structuredContent == ["sum": 2])
     }
 
-    @Test func badOutputBecomesToolError() async throws {
+    @Test func badOutputIsAnInternalErrorWithAGenericMessage() async throws {
         let server = Server(name: "s", version: "1", schemaValidator: TinyEngine())
         await server.addTool(addTool) { _, _ in .structured(["sum": "three"]) }
-        let wrongType = try await call(server, "add", ["a": 1, "b": 2])
-        #expect(wrongType.isError)
-        #expect(wrongType.content == [.text("Tool 'add' returned a result that does not match its output schema.")])
+        await #expect(throws: MCPError.internalError("Tool result does not match its output schema")) {
+            try await call(server, "add", ["a": 1, "b": 2])
+        }
         await server.addTool(addTool) { _, _ in .text("no structured content") }
-        let missing = try await call(server, "add", ["a": 1, "b": 2])
-        #expect(missing.isError)
+        await #expect(throws: MCPError.self) { try await call(server, "add", ["a": 1, "b": 2]) }
+        // A tool error is the tool's own verdict and passes through unchecked.
         await server.addTool(addTool) { _, _ in .error("tool failed") }
         let toolError = try await call(server, "add", ["a": 1, "b": 2])
         #expect(toolError.content == [.text("tool failed")])
@@ -128,34 +128,38 @@ struct SchemaValidationPrototypeTests {
         #expect(ran.withLock { $0 } == false)
     }
 
-    @Test func sdkRefusesNonLocalRefsAndDeepSchemasBeforeTheEngine() throws {
-        #expect(throws: JSONSchemaValidationError.self) {
-            try SchemaPrecheck.check(["properties": ["a": ["$ref": "http://169.254.169.254/x"]]])
+    @Test func sdkRefusesOnlyReferencesThatWouldNeedFetching() throws {
+        func refused(_ schema: Value) -> Bool {
+            do { try SchemaPrecheck.check(schema); return false } catch { return error.reason == .unresolvedReference }
         }
-        // A $ref key inside const is data, not a reference.
-        try SchemaPrecheck.check(["const": ["$ref": "https://example.com"]])
-        // A $ref to an $id embedded in the document resolves offline.
-        try SchemaPrecheck.check(["$defs": ["a": ["$id": "urn:a", "type": "string"]], "$ref": "urn:a"])
+        #expect(refused(["properties": ["a": ["$ref": "http://169.254.169.254/x"]]]))
+        #expect(refused(["$dynamicRef": "file:///etc/passwd"]))
+        #expect(refused(["allOf": [["$ref": "HTTPS://example.com/x"]]]))
+        // Data and unknown keywords are not schema positions.
+        for keyword in ["const", "default", "x-extension"] {
+            #expect(!refused([keyword: ["$ref": "https://example.com/x"]]))
+        }
+        #expect(!refused(["enum": [["$ref": "https://example.com/x"]]]))
+        #expect(!refused(["examples": [["$ref": "https://example.com/x"]]]))
+        // A reference to an $id declared in the document resolves offline.
+        #expect(!refused(["$defs": ["a": ["$id": "https://example.com/a", "type": "string"]], "$ref": "https://example.com/a"]))
+        // Relative references resolve against the nearest enclosing $id.
+        let nested: Value = [
+            "$id": "https://example.com/root/",
+            "$defs": [
+                "b": ["$id": "b.json", "$defs": ["c": ["$id": "c.json"]], "$ref": "c.json#/type"]
+            ],
+            "$ref": "b.json",
+        ]
+        #expect(!refused(nested))
+        #expect(refused(["$id": "https://example.com/root/", "$ref": "other.json"]))
+        // Without a base, or with a non-fetching scheme, resolution is the engine's job.
+        #expect(!refused(["$ref": "other.json"]))
+        #expect(!refused(["$ref": "urn:example:missing"]))
+        #expect(!refused(["$ref": "#/$defs/missing"]))
         var deep: Value = ["type": "string"]
         for _ in 0..<70 { deep = ["items": deep] }
         #expect(throws: JSONSchemaValidationError.self) { try SchemaPrecheck.check(deep) }
-    }
-
-    @Test func typedArrayOutputIsStructuredAt2026AndTextOnlyBefore() async throws {
-        struct Args: Decodable, Sendable {}
-        let server = Server(name: "s", version: "1", schemaValidator: TinyEngine())
-        let tool = Tool(name: "list", outputSchema: ["type": "array"])
-        await server.addTool(tool, arguments: Args.self, output: [Int].self) { _, _ in [1, 2] }
-        let modern = try await server.callRegisteredTool(
-            .init(name: "list", arguments: [:]),
-            context: .init(requestID: 1, method: CallTool.name, protocolVersion: Version.v2026_07_28))
-        #expect(!modern.isError)
-        #expect(modern.structuredContent == [1, 2])
-        let legacy = try await server.callRegisteredTool(
-            .init(name: "list", arguments: [:]),
-            context: .init(requestID: 2, method: CallTool.name, protocolVersion: "2025-11-25"))
-        #expect(!legacy.isError)
-        #expect(legacy.structuredContent == nil)
     }
 
     @Test func withoutValidatorNothingChanges() async throws {
@@ -187,7 +191,6 @@ struct SchemaValidationPrototypeTests {
             Issue.record("expected a task, got \(submission)")
             return
         }
-        let result = try await handle.result()
-        #expect(result.isError)
+        await #expect(throws: (any Error).self) { try await handle.result() }
     }
 }

@@ -262,7 +262,6 @@ extension Server {
         handler: @escaping @Sendable (Arguments, HandlerContext) async throws -> Output
     ) -> ToolRegistration {
         let toolName = tool.name
-        let hasOutputSchema = tool.outputSchema != nil
         return registerTool(tool) { params, context, logger in
             let decoded: Arguments
             switch try Self.decodeToolArguments(params.arguments, as: arguments, toolName: toolName) {
@@ -273,9 +272,7 @@ extension Server {
             }
             return try await Self.runToolWork(toolName: toolName, context: context, logger: logger) { callContext in
                 let result = try await handler(decoded, callContext)
-                // At 2026-07-28 a tool with an output schema may return any JSON value (SEP-2106).
-                return try Self.encodeStructuredToolOutput(
-                    result, anyValue: hasOutputSchema && (callContext.profile?.usesResultType ?? false))
+                return try Self.encodeStructuredToolOutput(result)
             }
         }
     }
@@ -349,15 +346,18 @@ extension Server {
         }
         let objectOnly = !(context.profile?.usesResultType ?? false)
         // A task-backed call is checked in runAsTask, when its work finishes.
-        callContext.toolResultCheck = { result in
+        // A result that breaks the tool's own output schema is a server fault, not a tool
+        // error the model could retry: -32603 with a generic message, the issues in the log.
+        callContext.toolResultCheck = { result throws(MCPError) in
             guard let issues = checks.checkResult(result, objectOnly: objectOnly) else { return result }
             logger?.error(
                 "Tool result does not match its output schema",
                 metadata: ["tool": "\(MCPRequestHeaders.sanitized(toolName))", "issues": "\(issues.prefix(20))"])
-            return .error("Tool '\(ToolSchemaChecks.modelText(toolName, limit: 128))' returned a result that does not match its output schema.")
+            throw MCPError.internalError("Tool result does not match its output schema")
         }
         let result = try await entry.handler(params, callContext, logger)
-        return callContext.toolResultCheck?(result) ?? result
+        guard let check = callContext.toolResultCheck else { return result }
+        return try check(result)
     }
 
     // MARK: - Internal helpers
@@ -533,8 +533,7 @@ extension Server {
     }
 
     private static func encodeStructuredToolOutput<Output: Encodable>(
-        _ output: Output,
-        anyValue: Bool = false
+        _ output: Output
     ) throws -> CallTool.Result {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
@@ -544,10 +543,6 @@ extension Server {
         case .object:
             let jsonText = String(decoding: try encoder.encode(value), as: UTF8.self)
             return CallTool.Result(content: [.text(jsonText)], structuredContent: value)
-        case .string(let text) where anyValue:
-            return CallTool.Result(content: [.text(text)], structuredContent: value)
-        case _ where anyValue:
-            return CallTool.Result(content: [.text(String(decoding: data, as: UTF8.self))], structuredContent: value)
         case .string(let text):
             return CallTool.Result(content: [.text(text)])
         default:

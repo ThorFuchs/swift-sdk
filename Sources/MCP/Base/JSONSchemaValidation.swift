@@ -19,9 +19,14 @@ import Foundation
 /// - bounds its work, compiling and validating, and throws
 ///   ``JSONSchemaValidationError/Reason/limitExceeded`` past its bounds.
 ///
-/// Before calling ``compile(_:)``, the SDK itself refuses schemas with a
-/// `$ref` outside the document and schemas nested deeper than
-/// ``JSONSchemaValidationError/maximumSchemaDepth``.
+/// Before calling ``compile(_:)``, the SDK itself refuses schemas nested
+/// deeper than ``JSONSchemaValidationError/maximumSchemaDepth`` and schemas
+/// with a `$ref` that resolves to a network or file URI not declared in the
+/// document. Resolving every other reference is the engine's job.
+///
+/// Bounded work and ECMA-262 `pattern` semantics are part of this contract:
+/// an engine that does not meet them voids them, while the SDK's own checks
+/// above still apply.
 public protocol JSONSchemaEngine: Sendable {
     /// Prepares a schema once, so that each later check reuses it.
     func compile(_ schema: Value) throws(JSONSchemaValidationError) -> any PreparedJSONSchema
@@ -106,19 +111,34 @@ public struct JSONSchemaValidationError: Error, Hashable, Sendable, CustomString
 // MARK: - SDK-side checks
 
 enum SchemaPrecheck {
-    /// Values of these keywords are data, not subschemas, so a `$ref` key inside them is not a reference.
-    private static let dataKeywords: Set<String> = ["const", "enum", "default", "examples"]
     private static let maximumNodes = 100_000
+    /// Keywords whose value is one subschema.
+    private static let schemaKeywords: Set<String> = [
+        "additionalProperties", "propertyNames", "items", "contains", "not", "if", "then", "else",
+        "unevaluatedItems", "unevaluatedProperties", "contentSchema",
+    ]
+    /// Keywords whose value maps names to subschemas.
+    private static let schemaMapKeywords: Set<String> = [
+        "properties", "patternProperties", "$defs", "definitions", "dependentSchemas",
+    ]
+    /// Keywords whose value is an array of subschemas.
+    private static let schemaArrayKeywords: Set<String> = ["allOf", "anyOf", "oneOf", "prefixItems"]
+    /// URI schemes that would make an engine reach outside the process.
+    private static let fetchingSchemes: Set<String> = ["http", "https", "ftp", "ws", "wss", "file"]
 
-    /// Refuses, before any engine sees it, a schema that references something outside
-    /// the document or nests too deeply. A `$ref` must be a fragment (`#...`) or name
-    /// an `$id` declared in the document.
+    /// Refuses, before any engine sees it, a schema that nests too deeply or whose
+    /// `$ref` or `$dynamicRef` resolves to a network or file URI that the document does
+    /// not declare with `$id`. Any other reference goes to the engine, which resolves
+    /// it offline or throws ``JSONSchemaValidationError/Reason/unresolvedReference``.
+    ///
+    /// Only schema positions are visited: a `"$ref"` inside `const`, `enum`, `default`,
+    /// `examples` or an unknown keyword is data, not a reference.
     static func check(_ schema: Value) throws(JSONSchemaValidationError) {
-        var ids: Set<String> = []
-        var refs: [String] = []
-        var stack: [(Value, Int)] = [(schema, 0)]
+        var declared: Set<String> = []
+        var references: [URL] = []
+        var stack: [(schema: Value, base: URL?, depth: Int)] = [(schema, nil, 0)]
         var nodes = 0
-        while let (value, depth) = stack.popLast() {
+        while let (value, inherited, depth) = stack.popLast() {
             nodes += 1
             guard nodes <= maximumNodes else {
                 throw JSONSchemaValidationError(.limitExceeded, "the schema has more than \(maximumNodes) nodes")
@@ -127,26 +147,49 @@ enum SchemaPrecheck {
                 throw JSONSchemaValidationError(
                     .limitExceeded, "the schema nests deeper than \(JSONSchemaValidationError.maximumSchemaDepth)")
             }
-            switch value {
-            case .object(let object):
-                if case .string(let id)? = object["$id"] { ids.insert(id.split(separator: "#", maxSplits: 1).first.map(String.init) ?? id) }
-                if case .string(let ref)? = object["$ref"] { refs.append(ref) }
-                if case .string(let ref)? = object["$dynamicRef"] { refs.append(ref) }
-                for (key, child) in object where !dataKeywords.contains(key) {
-                    stack.append((child, depth + 1))
+            guard case .object(let object) = value else { continue }
+            var base = inherited
+            if case .string(let id)? = object["$id"], let resolved = resolve(id, against: base) {
+                base = resolved
+                declared.insert(documentPart(resolved))
+            }
+            for keyword in ["$ref", "$dynamicRef"] {
+                if case .string(let reference)? = object[keyword], let resolved = resolve(reference, against: base) {
+                    references.append(resolved)
                 }
-            case .array(let array):
-                for child in array { stack.append((child, depth + 1)) }
-            default:
-                break
+            }
+            for (key, child) in object {
+                if schemaKeywords.contains(key) {
+                    if case .array(let items) = child, key == "items" {
+                        for item in items { stack.append((item, base, depth + 1)) }
+                    } else {
+                        stack.append((child, base, depth + 1))
+                    }
+                } else if schemaMapKeywords.contains(key), case .object(let members) = child {
+                    for member in members.values { stack.append((member, base, depth + 1)) }
+                } else if schemaArrayKeywords.contains(key), case .array(let items) = child {
+                    for item in items { stack.append((item, base, depth + 1)) }
+                }
             }
         }
-        for ref in refs where !ref.hasPrefix("#") {
-            let document = ref.split(separator: "#", maxSplits: 1).first.map(String.init) ?? ref
-            guard ids.contains(document) else {
-                throw JSONSchemaValidationError(.unresolvedReference, "$ref outside the document")
+        for reference in references {
+            guard let scheme = reference.scheme?.lowercased(), fetchingSchemes.contains(scheme) else { continue }
+            guard declared.contains(documentPart(reference)) else {
+                throw JSONSchemaValidationError(.unresolvedReference, "a reference would need fetching")
             }
         }
+    }
+
+    /// Resolves a URI reference; `nil` when it stays relative or does not parse.
+    private static func resolve(_ text: String, against base: URL?) -> URL? {
+        guard let url = URL(string: text, relativeTo: base)?.absoluteURL, url.scheme != nil else { return nil }
+        return url
+    }
+
+    /// The URI without its fragment.
+    private static func documentPart(_ url: URL) -> String {
+        let text = url.absoluteString
+        return text.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? text
     }
 }
 
